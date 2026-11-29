@@ -807,7 +807,8 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
   ParsedAST Result(Filename, Inputs.Version, std::move(Preamble),
                    std::move(Clang), std::move(Action), std::move(Tokens),
                    std::move(Macros), std::move(Marks), std::move(ParsedDecls),
-                   std::move(Diags), std::move(Includes), std::move(PI));
+                   std::move(Diags), std::move(Includes), std::move(PI),
+                   Inputs.Opts.HeuristicResolverUseSema);
   llvm::move(getIncludeCleanerDiags(Result, Inputs.Contents, *Inputs.TFS),
              std::back_inserter(Result.Diags));
   return std::move(Result);
@@ -901,14 +902,16 @@ ParsedAST::ParsedAST(PathRef TUPath, llvm::StringRef Version,
                      std::vector<PragmaMark> Marks,
                      std::vector<Decl *> LocalTopLevelDecls,
                      std::vector<Diag> Diags, IncludeStructure Includes,
-                     include_cleaner::PragmaIncludes PI)
+                     include_cleaner::PragmaIncludes PI,
+                     bool HeuristicResolverUseSema)
     : TUPath(TUPath), Version(Version), Preamble(std::move(Preamble)),
       Clang(std::move(Clang)), Action(std::move(Action)),
       Tokens(std::move(Tokens)), Macros(std::move(Macros)),
       Marks(std::move(Marks)), Diags(std::move(Diags)),
       LocalTopLevelDecls(std::move(LocalTopLevelDecls)),
       Includes(std::move(Includes)), PI(std::move(PI)),
-      Resolver(std::make_unique<HeuristicResolver>(getASTContext())) {
+      Resolver(std::make_unique<HeuristicResolver>(
+          getASTContext(), HeuristicResolverUseSema ? &getSema() : nullptr)) {
   assert(this->Clang);
   assert(this->Action);
 }

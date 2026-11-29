@@ -136,7 +136,8 @@ private:
             std::unique_ptr<FrontendAction> Action, syntax::TokenBuffer Tokens,
             MainFileMacros Macros, std::vector<PragmaMark> Marks,
             std::vector<Decl *> LocalTopLevelDecls, std::vector<Diag> Diags,
-            IncludeStructure Includes, include_cleaner::PragmaIncludes PI);
+            IncludeStructure Includes, include_cleaner::PragmaIncludes PI,
+            bool HeuristicResolverUseSema);
   Path TUPath;
   std::string Version;
   // In-memory preambles must outlive the AST, it is important that this member

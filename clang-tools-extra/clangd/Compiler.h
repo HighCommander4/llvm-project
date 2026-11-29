@@ -45,6 +45,9 @@ struct ParseOptions {
   bool ImportInsertions = false;
 
   bool SkipPreambleBuild = false;
+
+  // Whether HeuristicResolver may use Sema to resolve names in templates.
+  bool HeuristicResolverUseSema = true;
 };
 
 /// Information required to run clang, e.g. to parse AST or do code completion.

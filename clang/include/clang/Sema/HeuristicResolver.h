@@ -22,6 +22,7 @@ class DeclarationName;
 class DependentScopeDeclRefExpr;
 class FunctionProtoTypeLoc;
 class NamedDecl;
+class Sema;
 class Type;
 class UnresolvedUsingValueDecl;
 
@@ -45,7 +46,10 @@ class UnresolvedUsingValueDecl;
 // not a specialization. More advanced heuristics may be added in the future.
 class HeuristicResolver {
 public:
-  HeuristicResolver(ASTContext &Ctx) : Ctx(Ctx) {}
+  // `S`, if provided, is the Sema that produced the AST in `Ctx`, and must
+  // outlive this resolver. It is optional: passing it may enable more accurate
+  // heuristics, which are skipped if it is null.
+  HeuristicResolver(ASTContext &Ctx, Sema *S = nullptr) : Ctx(Ctx), S(S) {}
 
   // Try to heuristically resolve certain types of expressions, declarations, or
   // types to one or more likely-referenced declarations.
@@ -103,6 +107,9 @@ public:
 
 private:
   ASTContext &Ctx;
+  // Not used yet; will be used by heuristics that need to perform template
+  // argument substitution.
+  [[maybe_unused]] Sema *S;
 };
 
 } // namespace clang

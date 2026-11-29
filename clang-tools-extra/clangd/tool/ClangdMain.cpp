@@ -533,6 +533,15 @@ opt<bool> SkipPreambleBuild{
     init(ParseOptions().SkipPreambleBuild),
 };
 
+opt<bool> HeuristicResolverUseSema{
+    "heuristic-resolver-use-sema",
+    cat(Misc),
+    desc("Use semantic analysis to more accurately resolve names in "
+         "templates. Disabling this can work around crashes in that code"),
+    Hidden,
+    init(ParseOptions().HeuristicResolverUseSema),
+};
+
 #if defined(__GLIBC__) && CLANGD_MALLOC_TRIM
 opt<bool> EnableMallocTrim{
     "malloc-trim",
@@ -1039,6 +1048,7 @@ clangd accepts flags on the commandline, and in the CLANGD_FLAGS environment var
   Opts.UseDirtyHeaders = UseDirtyHeaders;
   Opts.PreambleParseForwardingFunctions = PreambleParseForwardingFunctions;
   Opts.SkipPreambleBuild = SkipPreambleBuild;
+  Opts.HeuristicResolverUseSema = HeuristicResolverUseSema;
   Opts.ImportInsertions = ImportInsertions;
   Opts.QueryDriverGlobs = std::move(QueryDriverGlobs);
   Opts.TweakFilter = [&](const Tweak &T) {

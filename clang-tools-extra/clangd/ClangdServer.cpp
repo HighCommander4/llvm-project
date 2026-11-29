@@ -224,6 +224,7 @@ ClangdServer::ClangdServer(const GlobalCompilationDatabase &CDB,
       LineFoldingOnly(Opts.LineFoldingOnly),
       PreambleParseForwardingFunctions(Opts.PreambleParseForwardingFunctions),
       SkipPreambleBuild(Opts.SkipPreambleBuild),
+      HeuristicResolverUseSema(Opts.HeuristicResolverUseSema),
       ImportInsertions(Opts.ImportInsertions),
       PublishInactiveRegions(Opts.PublishInactiveRegions),
       WorkspaceRoot(Opts.WorkspaceRoot),
@@ -305,6 +306,7 @@ void ClangdServer::addDocument(PathRef File, llvm::StringRef Contents,
   ParseOptions Opts;
   Opts.PreambleParseForwardingFunctions = PreambleParseForwardingFunctions;
   Opts.ImportInsertions = ImportInsertions;
+  Opts.HeuristicResolverUseSema = HeuristicResolverUseSema;
 
   // Compile command is set asynchronously during update, as it can be slow.
   ParseInputs Inputs;

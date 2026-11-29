@@ -194,6 +194,9 @@ public:
     // If true, skip preamble build.
     bool SkipPreambleBuild = false;
 
+    // If true, HeuristicResolver may use Sema to resolve names in templates.
+    bool HeuristicResolverUseSema = true;
+
     /// Whether include fixer insertions for Objective-C code should use #import
     /// instead of #include.
     bool ImportInsertions = false;
@@ -514,6 +517,8 @@ private:
   bool PreambleParseForwardingFunctions = true;
 
   bool SkipPreambleBuild = false;
+
+  bool HeuristicResolverUseSema = true;
 
   bool ImportInsertions = false;
 
