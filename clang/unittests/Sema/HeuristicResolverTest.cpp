@@ -763,6 +763,196 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_Base) {
       cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
 }
 
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_ReferenceReturnType) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      typedef A& reference;
+      reference front();
+    };
+    template <class T>
+    void baz() {
+      S<T, Custom> s;
+      s.front().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "s.front().foo()", where the return type of
+  // "front()" is a reference to the template parameter "A", rather than "A"
+  // itself.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_PointerReturnType) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      A* ptr();
+    };
+    template <class T>
+    void baz() {
+      S<T, Custom> s;
+      s.ptr()->foo();
+    }
+  )cpp";
+  // As above, but with a pointer to the template parameter.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DataMember) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      A field;
+    };
+    template <class T>
+    void baz(S<T, Custom> s) {
+      s.field.foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "s.field.foo()", where the type of the data
+  // member "field" is the template parameter "A".
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_StaticCall) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      static A make();
+    };
+    template <class T>
+    void baz() {
+      S<T, Custom>::make().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "S<T, Custom>::make().foo()", where "make" is
+  // named by a qualified name rather than a member access.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameObjectType) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      A bar();
+    };
+    template <class T>
+    struct Traits {
+      typedef S<T, Custom> vec;
+    };
+    template <class T>
+    void baz() {
+      typename Traits<T>::vec v;
+      v.bar().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "v.bar().foo()", where the type of "v" is
+  // itself a dependent member typedef naming "S<T, Custom>".
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameBase) {
+  std::string Code = R"cpp(
+    struct Custom {
+      void foo();
+    };
+    template <class A>
+    struct Base {
+      A get();
+    };
+    template <class T, class A>
+    struct Traits {
+      typedef Base<A> base;
+    };
+    template <class T, class A>
+    struct Derived : Traits<T, A>::base {};
+    template <class T>
+    void bar(Derived<T, Custom> d) {
+      d.get().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "d.get().foo()", where "get" is declared in a
+  // base class that is named by a dependent member typedef.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
+TEST(HeuristicResolver,
+     MemberExpr_DefaultTemplateArgument_OfEnclosingTemplate_Typedef) {
+  std::string Code = R"cpp(
+    struct Default {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A = Default>
+    struct S {
+      typedef A type;
+    };
+    template <class T, class A = Custom>
+    struct C {
+      typename S<T, A>::type t;
+      void f() {
+        t.foo();
+      }
+    };
+  )cpp";
+  // Test resolution of "foo" in "t.foo()", where the argument written for S's
+  // "A" is C's own "A", whose default argument should be used.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+}
+
 TEST(HeuristicResolver, MemberExpr_DefaultTemplateArgumentThroughBase) {
   std::string Code = R"cpp(
     struct Result {
