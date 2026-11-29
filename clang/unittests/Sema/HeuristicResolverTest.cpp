@@ -12,6 +12,8 @@
 #include "clang/Tooling/Tooling.h"
 #include "gmock/gmock-matchers.h"
 #include "gtest/gtest.h"
+#include <tuple>
+#include <type_traits>
 
 using namespace clang::ast_matchers;
 using testing::ElementsAre;
@@ -32,16 +34,40 @@ template <typename InputNode>
 using ResolveFnT = std::function<std::vector<const NamedDecl *>(
     const HeuristicResolver *, InputNode)>;
 
-// Test heuristic resolution on `Code` using the resolution procedure
-// `ResolveFn`, which takes a `HeuristicResolver` and an input AST node of type
-// `InputNode` and returns a `std::vector<const NamedDecl *>`.
-// `InputMatcher` should be an AST matcher that matches a single node to pass as
-// input to `ResolveFn`, bound to the ID "input". `OutputMatchers` should be AST
-// matchers that each match a single node, bound to the ID "output".
+// The expected outputs of a test case for just one of the two modes in which
+// expectResolution() runs the HeuristicResolver: with a Sema, or without one.
+// Created by withSema() and noSema() below.
+template <bool UseSema, typename... OutputMatchers> struct ModeOutputs {
+  static constexpr bool UsesSema = UseSema;
+  std::tuple<OutputMatchers...> Matchers;
+};
+
+template <typename T> struct IsModeOutputs : std::false_type {};
+template <bool UseSema, typename... Ms>
+struct IsModeOutputs<ModeOutputs<UseSema, Ms...>> : std::true_type {};
+
+// For a test case whose expected outputs differ depending on whether the
+// HeuristicResolver has a Sema, these label the outputs expected in each mode.
+// Usage:
+//   expectResolution(Code, ResolveFn, InputMatcher,
+//                    withSema(OutputMatchers...),
+//                    noSema(OutputMatchers...));
+template <typename... OutputMatchers>
+ModeOutputs<true, OutputMatchers...> withSema(const OutputMatchers &...OMS) {
+  return {{OMS...}};
+}
+template <typename... OutputMatchers>
+ModeOutputs<false, OutputMatchers...> noSema(const OutputMatchers &...OMS) {
+  return {{OMS...}};
+}
+
+// Implementation of expectResolution() below, for one of the two modes.
 template <typename InputNode, typename ParamT, typename InputMatcher,
           typename... OutputMatchers>
-void expectResolution(llvm::StringRef Code, ResolveFnT<ParamT> ResolveFn,
-                      const InputMatcher &IM, const OutputMatchers &...OMS) {
+void expectResolutionInMode(llvm::StringRef Code, ResolveFnT<ParamT> ResolveFn,
+                            const InputMatcher &IM, bool UseSema,
+                            const std::tuple<OutputMatchers...> &OMS) {
+  SCOPED_TRACE(UseSema ? "with Sema" : "without Sema");
   auto TU = tooling::buildASTFromCodeWithArgs(
       Code, {"-std=c++23"}, "input.cc", "clang-tool",
       std::make_shared<PCHContainerOperations>(),
@@ -72,13 +98,56 @@ void expectResolution(llvm::StringRef Code, ResolveFnT<ParamT> ResolveFn,
     return ExpectedOutput == Actual;
   };
 
-  HeuristicResolver H(Ctx);
+  ASSERT_TRUE(TU->hasSema());
+  HeuristicResolver H(Ctx, UseSema ? &TU->getSema() : nullptr);
   std::vector<const NamedDecl *> Results;
   if constexpr (std::is_pointer_v<ParamT>)
     Results = ResolveFn(&H, Input);
   else
     Results = ResolveFn(&H, *Input);
-  EXPECT_THAT(Results, ElementsAre(matchAdapter(OMS, OutputNodeMatches)...));
+  std::apply(
+      [&](const auto &...M) {
+        EXPECT_THAT(Results,
+                    ElementsAre(matchAdapter(M, OutputNodeMatches)...));
+      },
+      OMS);
+}
+
+// Test heuristic resolution on `Code` using the resolution procedure
+// `ResolveFn`, which takes a `HeuristicResolver` and an input AST node of type
+// `InputNode` and returns a `std::vector<const NamedDecl *>`.
+// `InputMatcher` should be an AST matcher that matches a single node to pass as
+// input to `ResolveFn`, bound to the ID "input". `OutputMatchers` should be AST
+// matchers that each match a single node, bound to the ID "output".
+// The resolution is tested both with and without a Sema being passed to the
+// HeuristicResolver, each on a separately parsed AST. If the expected outputs
+// differ between the two, pass them as `withSema(...), noSema(...)` instead.
+template <typename InputNode, typename ParamT, typename InputMatcher,
+          typename... OutputMatchers>
+void expectResolution(llvm::StringRef Code, ResolveFnT<ParamT> ResolveFn,
+                      const InputMatcher &IM, const OutputMatchers &...OMS) {
+  auto Outputs = std::tie(OMS...);
+  if constexpr ((IsModeOutputs<OutputMatchers>::value || ...)) {
+    static_assert(sizeof...(OMS) == 2,
+                  "expected outputs must be withSema(...), noSema(...)");
+    const auto &WithSemaOMS = std::get<0>(Outputs);
+    const auto &NoSemaOMS = std::get<1>(Outputs);
+    using WithSemaT = std::decay_t<decltype(WithSemaOMS)>;
+    using NoSemaT = std::decay_t<decltype(NoSemaOMS)>;
+    static_assert(IsModeOutputs<WithSemaT>::value &&
+                      IsModeOutputs<NoSemaT>::value && WithSemaT::UsesSema &&
+                      !NoSemaT::UsesSema,
+                  "expected outputs must be withSema(...), noSema(...)");
+    expectResolutionInMode<InputNode>(Code, ResolveFn, IM, /*UseSema=*/false,
+                                      NoSemaOMS.Matchers);
+    expectResolutionInMode<InputNode>(Code, ResolveFn, IM, /*UseSema=*/true,
+                                      WithSemaOMS.Matchers);
+  } else {
+    expectResolutionInMode<InputNode>(Code, ResolveFn, IM, /*UseSema=*/false,
+                                      Outputs);
+    expectResolutionInMode<InputNode>(Code, ResolveFn, IM, /*UseSema=*/true,
+                                      Outputs);
+  }
 }
 
 // Wrapper for the above that accepts a HeuristicResolver member function
