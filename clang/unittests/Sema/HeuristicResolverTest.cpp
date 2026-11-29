@@ -770,10 +770,16 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument) {
   )cpp";
   // Test resolution of "foo" in "s.bar().foo()", where the explicit argument
   // for "A" must take precedence over its default argument.
+  // FIXME: Without Sema, this resolves to Default::foo, using A's default
+  // argument instead of the explicit one. Giving no result may be better than
+  // giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_Typedef) {
@@ -796,10 +802,14 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_Typedef) {
   )cpp";
   // As above, but reaching the parameter through a member typedef rather than
   // a return type.
+  // FIXME: As above, giving no result without Sema may be better.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_Base) {
@@ -829,7 +839,9 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_Base) {
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema());
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_ReferenceReturnType) {
@@ -854,10 +866,16 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_ReferenceReturnType) {
   // Test resolution of "foo" in "s.front().foo()", where the return type of
   // "front()" is a reference to the template parameter "A", rather than "A"
   // itself.
+  // FIXME: Without Sema, this resolves to Default::foo, using A's default
+  // argument instead of the explicit one. Giving no result may be better than
+  // giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_PointerReturnType) {
@@ -879,10 +897,14 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_PointerReturnType) {
     }
   )cpp";
   // As above, but with a pointer to the template parameter.
+  // FIXME: As above, giving no result without Sema may be better.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DataMember) {
@@ -904,10 +926,16 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DataMember) {
   )cpp";
   // Test resolution of "foo" in "s.field.foo()", where the type of the data
   // member "field" is the template parameter "A".
+  // FIXME: Without Sema, this resolves to Default::foo, using A's default
+  // argument instead of the explicit one. Giving no result may be better than
+  // giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_StaticCall) {
@@ -929,10 +957,16 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_StaticCall) {
   )cpp";
   // Test resolution of "foo" in "S<T, Custom>::make().foo()", where "make" is
   // named by a qualified name rather than a member access.
+  // FIXME: Without Sema, this resolves to Default::foo, using A's default
+  // argument instead of the explicit one. Giving no result may be better than
+  // giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameObjectType) {
@@ -959,10 +993,16 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameObjectType) {
   )cpp";
   // Test resolution of "foo" in "v.bar().foo()", where the type of "v" is
   // itself a dependent member typedef naming "S<T, Custom>".
+  // FIXME: Without Sema, this resolves to Default::foo, using A's default
+  // argument instead of the explicit one. Giving no result may be better than
+  // giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameBase) {
@@ -990,7 +1030,9 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameBase) {
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema());
 }
 
 TEST(HeuristicResolver,
@@ -1016,10 +1058,16 @@ TEST(HeuristicResolver,
   )cpp";
   // Test resolution of "foo" in "t.foo()", where the argument written for S's
   // "A" is C's own "A", whose default argument should be used.
+  // FIXME: Without Sema, this resolves to Default::foo, using the default
+  // argument of S's "A" instead of the argument written for it. Giving no
+  // result may be better than giving an incorrect one.
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Default")))
+                 .bind("output")));
 }
 
 TEST(HeuristicResolver, MemberExpr_DefaultTemplateArgumentThroughBase) {
@@ -1050,7 +1098,9 @@ TEST(HeuristicResolver, MemberExpr_DefaultTemplateArgumentThroughBase) {
   expectResolution(
       Code, &HeuristicResolver::resolveMemberExpr,
       cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
-      cxxMethodDecl(hasName("foo"), ofClass(hasName("Result"))).bind("output"));
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Result")))
+                   .bind("output")),
+      noSema());
 }
 
 TEST(HeuristicResolver, MemberExpr_DefaultTemplateTemplateArgument) {
