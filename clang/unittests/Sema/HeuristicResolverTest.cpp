@@ -1035,6 +1035,98 @@ TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameBase) {
       noSema());
 }
 
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_BaseThroughMetafunction) {
+  std::string Code = R"cpp(
+    struct Other {
+      void foo();
+    };
+    struct Custom {
+      void foo();
+    };
+    template <class A>
+    struct Holder {
+      A get();
+    };
+    template <class X, class Y>
+    struct Wrap {
+      typedef Holder<X> type;
+    };
+    template <class First, class A, class U>
+    struct Derived : Wrap<A, U>::type {};
+    template <class U>
+    void bar(Derived<Other, Custom, U> d) {
+      d.get().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "d.get().foo()", where the base class
+  // declaring "get" is computed from Derived's "A" by a metafunction. Wrap's
+  // "X", Holder's "A" and Derived's "First" are all the first parameter of
+  // their template, so each template's arguments must be substituted before
+  // moving on to the next one, or "get()" would wrongly be taken to return
+  // Derived's first argument, "Other".
+  // (Wrap is also passed "U", to keep "Wrap<Custom, U>" dependent; see
+  // MemberExpr_ExplicitArgument_DependentNameReturnType for why that matters.)
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"),
+      withSema(cxxMethodDecl(hasName("foo"), ofClass(hasName("Custom")))
+                   .bind("output")),
+      noSema());
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_DependentNameReturnType) {
+  std::string Code = R"cpp(
+    struct Custom {
+      void foo();
+    };
+    template <class A>
+    struct Traits {
+      typedef A type;
+    };
+    template <class T, class A>
+    struct S {
+      typename Traits<A>::type get();
+    };
+    template <class T>
+    void baz(S<T, Custom> s) {
+      s.get().foo();
+    }
+  )cpp";
+  // Test resolution of "foo" in "s.get().foo()", where the return type of
+  // "get()" is a dependent name whose qualifier depends only on "A".
+  // FIXME: This should resolve to Custom::foo with Sema, but the argument for
+  // "A" is not substituted into the return type: that would make Sema look up
+  // "type" in Traits<Custom>, instantiating it.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"));
+}
+
+TEST(HeuristicResolver, MemberExpr_ExplicitArgument_ReturnTypeWithExpression) {
+  std::string Code = R"cpp(
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A>
+    struct S {
+      auto get(A a) -> decltype(a);
+    };
+    template <class T>
+    void baz(S<T, Custom> s) {
+      s.get(Custom()).foo();
+    }
+  )cpp";
+  // Test that "foo" in "s.get(Custom()).foo()" does not resolve, and in
+  // particular that substituting the arguments of "S<T, Custom>" into the
+  // return type of "get()", which refers to a parameter of "get()", is not
+  // attempted: outside of an actual instantiation, Sema has no instantiation
+  // of the parameter to substitute.
+  // FIXME: This should resolve to Custom::foo with Sema.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("foo")).bind("input"));
+}
+
 TEST(HeuristicResolver,
      MemberExpr_DefaultTemplateArgument_OfEnclosingTemplate_Typedef) {
   std::string Code = R"cpp(
@@ -1319,6 +1411,41 @@ TEST(HeuristicResolver, DependentNameType_MutualRecursion) {
                             hasType(dependentNameType().bind("input"))))))));
 }
 
+TEST(HeuristicResolver, DependentNameType_RecursionWithSubstitution) {
+  std::string Code = R"cpp(
+    template <typename T>
+    struct X {
+      typedef typename X<T*>::type type;
+    };
+    template <typename T>
+    void foo() {
+      typename X<T>::type t;
+      t.bar();
+    }
+  )cpp";
+  // Test that resolution of "bar" in "t.bar()" terminates. With template
+  // arguments substituted into what is found, each step of resolving
+  // "X<T>::type" names a different type: X<T*>::type, X<T**>::type, etc.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("bar")).bind("input"));
+}
+
+TEST(HeuristicResolver, MemberExpr_RecursiveBaseWithSubstitution) {
+  std::string Code = R"cpp(
+    template <typename T>
+    struct X : X<T*> {};
+    template <typename T>
+    void foo(X<T> x) {
+      x.bar();
+    }
+  )cpp";
+  // As above, but with each step being a base class.
+  expectResolution(
+      Code, &HeuristicResolver::resolveMemberExpr,
+      cxxDependentScopeMemberExpr(hasMemberName("bar")).bind("input"));
+}
+
 TEST(HeuristicResolver, NestedNameSpecifier) {
   // Test resolution of "B" in "A<T>::B::C".
   // Unlike the "C", the "B" does not get its own DependentNameTypeLoc node,
@@ -1487,6 +1614,67 @@ void expectParameterNames(ASTContext &Ctx, const InputMatcher &IM,
   ASSERT_TRUE(Loc);
   EXPECT_THAT(Loc.getParams(),
               ElementsAre(ParamNameMatcher(ExpectedParameterNames)...));
+}
+
+TEST(HeuristicResolver, NoCrashOnInvalidCode) {
+  std::string Code = R"cpp(
+    struct Custom {
+      void foo();
+    };
+    template <class T, class A>
+    struct S {
+      A get();
+      A field;
+      typedef A type;
+    };
+    template <class T>
+    void f1(S<T> s) { s.get().foo(); }
+    template <class T>
+    void f2(S<T, Custom, int> s) { s.get().foo(); s.field.foo(); }
+    template <class T>
+    struct Bad : Undeclared<T> {};
+    template <class T>
+    void f3(Bad<T> b) { b.get().foo(); }
+    template <class T>
+    struct TooFew : S<T> {};
+    template <class T>
+    void f4(TooFew<T> t) { t.get().foo(); t.field.foo(); }
+    template <class T, class A = typename T::missing>
+    struct D {
+      A get();
+    };
+    template <class T>
+    void f5(D<T> d) { d.get().foo(); }
+    template <int N>
+    struct Arr {
+      int get();
+    };
+    template <class T>
+    void f6(Arr<T> a) { a.get().foo(); }
+    template <class T>
+    void f7(S<T, Custom> s) { s.get().foo(; }
+    template <class T>
+    void f8(typename S<T, Undeclared>::type t) { t.foo(); }
+  )cpp";
+  // Test that resolution in code with errors, as an editor sees it while it is
+  // being edited, does not crash, with or without Sema.
+  auto TU = tooling::buildASTFromCodeWithArgs(
+      Code, {"-std=c++23"}, "input.cc", "clang-tool",
+      std::make_shared<PCHContainerOperations>(),
+      tooling::getClangStripDependencyFileAdjuster(),
+      tooling::FileContentMappings(), nullptr, llvm::vfs::getRealFileSystem(),
+      CaptureDiagsKind::All);
+  ASSERT_TRUE(TU);
+  ASSERT_TRUE(TU->hasSema());
+  auto &Ctx = TU->getASTContext();
+  for (Sema *S : {static_cast<Sema *>(nullptr), &TU->getSema()}) {
+    HeuristicResolver H(Ctx, S);
+    for (const auto &M :
+         match(cxxDependentScopeMemberExpr().bind("input"), Ctx))
+      H.resolveMemberExpr(M.getNodeAs<CXXDependentScopeMemberExpr>("input"));
+    for (const auto &M : match(dependentNameType().bind("input"), Ctx))
+      H.resolveDependentNameType(M.getNodeAs<DependentNameType>("input"));
+  }
 }
 
 TEST(HeuristicResolver, ProtoTypeLoc) {

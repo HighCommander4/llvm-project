@@ -8,16 +8,40 @@
 
 #include "clang/Sema/HeuristicResolver.h"
 #include "clang/AST/ASTContext.h"
-#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/DeclTemplate.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/TemplateBase.h"
 #include "clang/AST/TemplateName.h"
 #include "clang/AST/Type.h"
+#include "clang/Sema/Sema.h"
+#include "clang/Sema/Template.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 namespace clang {
 
 namespace {
+
+// A declaration found by name lookup, together with the type naming the class
+// it was found in, if known.
+// Name lookup in a dependent type happens in the primary template (see
+// HeuristicResolverImpl::resolveDependentMember()), which discards the
+// template arguments the type was written with. `Owner` keeps them, so that
+// they can be substituted back into the types of what was found (see
+// HeuristicResolverImpl::substituteOwnerArguments()).
+struct FoundDecl {
+  const NamedDecl *Decl;
+  QualType Owner;
+};
+using FoundDecls = std::vector<FoundDecl>;
+
+std::vector<const NamedDecl *> stripOwners(const FoundDecls &Found) {
+  std::vector<const NamedDecl *> Result;
+  Result.reserve(Found.size());
+  for (const FoundDecl &FD : Found)
+    Result.push_back(FD.Decl);
+  return Result;
+}
 
 // Helper class for implementing HeuristicResolver.
 // Unlike HeuristicResolver which is a long-lived class,
@@ -28,36 +52,47 @@ namespace {
 // nodes that have already been seen to avoid infinite recursion.
 class HeuristicResolverImpl {
 public:
-  HeuristicResolverImpl(ASTContext &Ctx) : Ctx(Ctx) {}
+  HeuristicResolverImpl(ASTContext &Ctx, Sema *S) : Ctx(Ctx), S(S) {}
 
   // These functions match the public interface of HeuristicResolver
   // (but aren't const since they may modify the recursion protection sets).
-  std::vector<const NamedDecl *>
-  resolveMemberExpr(const CXXDependentScopeMemberExpr *ME);
-  std::vector<const NamedDecl *>
-  resolveDeclRefExpr(const DependentScopeDeclRefExpr *RE);
-  std::vector<const NamedDecl *> resolveCalleeOfCallExpr(const CallExpr *CE);
-  std::vector<const NamedDecl *>
-  resolveUsingValueDecl(const UnresolvedUsingValueDecl *UUVD);
-  std::vector<const NamedDecl *>
-  resolveDependentNameType(const DependentNameType *DNT);
-  std::vector<const NamedDecl *>
+  // Those returning declarations also return the type of the class each one
+  // was found in, see FoundDecl.
+  FoundDecls resolveMemberExpr(const CXXDependentScopeMemberExpr *ME);
+  FoundDecls resolveDeclRefExpr(const DependentScopeDeclRefExpr *RE);
+  FoundDecls resolveCalleeOfCallExpr(const CallExpr *CE);
+  // `Owner` is the type of the class in which `UUVD` was found, if known.
+  FoundDecls resolveUsingValueDecl(const UnresolvedUsingValueDecl *UUVD,
+                                   QualType Owner = QualType());
+  FoundDecls resolveDependentNameType(const DependentNameType *DNT);
+  FoundDecls
   resolveTemplateSpecializationType(const TemplateSpecializationType *TST);
   QualType resolveNestedNameSpecifierToType(NestedNameSpecifier NNS);
   QualType getPointeeType(QualType T);
-  std::vector<const NamedDecl *>
-  lookupDependentName(CXXRecordDecl *RD, DeclarationName Name,
+  // `Owner` is the type naming `RD`, if known.
+  FoundDecls
+  lookupDependentName(CXXRecordDecl *RD, QualType Owner, DeclarationName Name,
                       llvm::function_ref<bool(const NamedDecl *ND)> Filter);
-  TagDecl *resolveTypeToTagDecl(QualType T);
+  // If `Named` is not null, it is set to the type naming the returned class,
+  // with any template arguments it was named with.
+  TagDecl *resolveTypeToTagDecl(QualType T, QualType *Named = nullptr);
   QualType simplifyType(QualType Type, const Expr *E, bool UnwrapPointer);
   QualType resolveExprToType(const Expr *E);
   FunctionProtoTypeLoc getFunctionProtoTypeLoc(const Expr *Fn);
 
 private:
   ASTContext &Ctx;
+  // If not null, used to substitute template arguments; see
+  // substituteOwnerArguments().
+  Sema *S;
 
   // Recursion protection sets
   llvm::SmallPtrSet<const DependentNameType *, 4> SeenDependentNameTypes;
+  // Substituting template arguments into what is found can produce a new
+  // dependent name at each step, which the set above does not catch (e.g.
+  // `typedef typename X<T *>::type type;` inside `X`), so the depth of nested
+  // dependent name resolution is limited as well.
+  unsigned DependentNameTypeDepth = 0;
 
   // Given a tag-decl type and a member name, heuristically resolve the
   // name to one or more declarations.
@@ -68,16 +103,21 @@ private:
   // (e.g. an overloaded method in the primary template).
   // This heuristic will give the desired answer in many cases, e.g.
   // for a call to vector<T>::size().
-  std::vector<const NamedDecl *>
+  FoundDecls
   resolveDependentMember(QualType T, DeclarationName Name,
                          llvm::function_ref<bool(const NamedDecl *ND)> Filter);
 
-  std::vector<const NamedDecl *> resolveExprToDecls(const Expr *E);
+  FoundDecls resolveExprToDecls(const Expr *E);
   QualType resolveTypeOfCallExpr(const CallExpr *CE);
+  QualType resolveDeclToType(const FoundDecl &FD);
+  QualType resolveDeclsToType(const FoundDecls &Found);
 
-  bool findOrdinaryMemberInDependentClasses(const CXXBaseSpecifier *Specifier,
-                                            CXXBasePath &Path,
-                                            DeclarationName Name);
+  bool lookupInDependentBases(
+      const CXXRecordDecl *RD, QualType Owner, DeclarationName Name,
+      llvm::function_ref<bool(const NamedDecl *ND)> Filter, FoundDecls &Results,
+      llvm::SmallPtrSetImpl<const CXXRecordDecl *> &Visiting);
+
+  QualType substituteOwnerArguments(QualType T, QualType Owner);
 };
 
 // Convenience lambdas for use as the 'Filter' parameter of
@@ -119,32 +159,93 @@ QualType getDefaultTemplateArgument(QualType T) {
   return DefaultArg.getAsType();
 }
 
-QualType resolveDeclToType(const NamedDecl *D, ASTContext &Ctx) {
-  if (const auto *TempD = dyn_cast<TemplateDecl>(D)) {
-    D = TempD->getTemplatedDecl();
-  }
-  // Check this before the TypeDecl case below, which a TypedefNameDecl also
-  // satisfies: canonicalizing it would discard the TemplateTypeParmDecl that
-  // the default argument hangs off.
-  if (const auto *TND = dyn_cast<TypedefNameDecl>(D)) {
-    if (QualType Default = getDefaultTemplateArgument(TND->getUnderlyingType());
-        !Default.isNull())
-      return Default;
-  }
-  if (const auto *TD = dyn_cast<TypeDecl>(D))
-    return Ctx.getCanonicalTypeDeclType(TD);
-  if (const auto *VD = dyn_cast<ValueDecl>(D)) {
-    return VD->getType();
-  }
-  return QualType();
-}
+// Determines whether a type that refers to the template parameters at depth 0
+// would still be dependent after substituting `Args` for them.
+class StaysDependentChecker : public DynamicRecursiveASTVisitor {
+public:
+  StaysDependentChecker(ArrayRef<TemplateArgument> Args) : Args(Args) {}
 
-QualType resolveDeclsToType(const std::vector<const NamedDecl *> &Decls,
-                            ASTContext &Ctx) {
-  if (Decls.size() != 1) // Names an overload set -- just bail.
-    return QualType();
-  return resolveDeclToType(Decls[0], Ctx);
-}
+  bool StaysDependent = false;
+
+  bool VisitTemplateTypeParmType(TemplateTypeParmType *T) override {
+    check(T->getDepth(), T->getIndex());
+    return !StaysDependent;
+  }
+  bool VisitTemplateSpecializationType(TemplateSpecializationType *T) override {
+    if (const auto *TTPD = dyn_cast_if_present<TemplateTemplateParmDecl>(
+            T->getTemplateName().getAsTemplateDecl()))
+      check(TTPD->getDepth(), TTPD->getIndex());
+    return !StaysDependent;
+  }
+  bool VisitDeclRefExpr(DeclRefExpr *E) override {
+    if (const auto *NTTPD = dyn_cast<NonTypeTemplateParmDecl>(E->getDecl()))
+      check(NTTPD->getDepth(), NTTPD->getIndex());
+    return !StaysDependent;
+  }
+
+private:
+  ArrayRef<TemplateArgument> Args;
+
+  void check(unsigned Depth, unsigned Index) {
+    if (Depth != 0 || Index >= Args.size() || Args[Index].isDependent())
+      StaysDependent = true;
+  }
+};
+
+// Determines whether Sema can be asked to substitute `Args` (the arguments for
+// the template parameters at depth 0) into a type, without the risk of it
+// asserting or of it performing instantiations, which would modify the AST.
+class SubstitutionSafetyChecker : public DynamicRecursiveASTVisitor {
+public:
+  SubstitutionSafetyChecker(ArrayRef<TemplateArgument> Args) : Args(Args) {}
+
+  bool Safe = true;
+
+  // Outside of an actual instantiation, substituting into an expression that
+  // refers to a declaration (e.g. a function parameter in a `decltype`) can
+  // fail to find the declaration's instantiation, so only allow expressions
+  // made up of literals and references to non-type template parameters.
+  bool TraverseStmt(Stmt *St) override {
+    if (!St)
+      return true;
+    if (isa<IntegerLiteral, CXXBoolLiteralExpr, CharacterLiteral>(St))
+      return true;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(St);
+        DRE && isa<NonTypeTemplateParmDecl>(DRE->getDecl()))
+      return true;
+    if (isa<ImplicitCastExpr, ParenExpr, ConstantExpr>(St))
+      return DynamicRecursiveASTVisitor::TraverseStmt(St);
+    Safe = false;
+    return false;
+  }
+
+  // Substituting into a dependent name whose qualifier stops being dependent
+  // makes Sema look the name up in the qualifier, which can instantiate it.
+  bool VisitDependentNameType(DependentNameType *T) override {
+    checkQualifier(T->getQualifier());
+    return Safe;
+  }
+  bool VisitTemplateSpecializationType(TemplateSpecializationType *T) override {
+    if (const DependentTemplateStorage *DTN =
+            T->getTemplateName().getAsDependentTemplateName())
+      checkQualifier(DTN->getQualifier());
+    return Safe;
+  }
+
+private:
+  ArrayRef<TemplateArgument> Args;
+
+  void checkQualifier(NestedNameSpecifier NNS) {
+    if (NNS.getKind() != NestedNameSpecifier::Kind::Type) {
+      Safe = false;
+      return;
+    }
+    StaysDependentChecker Checker(Args);
+    Checker.TraverseType(QualType(NNS.getAsType(), 0));
+    if (!Checker.StaysDependent)
+      Safe = false;
+  }
+};
 
 TemplateName getReferencedTemplateName(const Type *T) {
   if (const auto *TST = T->getAs<TemplateSpecializationType>()) {
@@ -159,21 +260,25 @@ TemplateName getReferencedTemplateName(const Type *T) {
 // Helper function for HeuristicResolver::resolveDependentMember()
 // which takes a possibly-dependent type `T` and heuristically
 // resolves it to a CXXRecordDecl in which we can try name lookup.
-TagDecl *HeuristicResolverImpl::resolveTypeToTagDecl(QualType QT) {
-  const Type *T = QT.getTypePtrOrNull();
-  if (!T)
+TagDecl *HeuristicResolverImpl::resolveTypeToTagDecl(QualType QT,
+                                                     QualType *Named) {
+  if (QT.isNull())
     return nullptr;
 
-  // Unwrap type sugar such as type aliases.
-  T = T->getCanonicalTypeInternal().getTypePtr();
-
-  if (const auto *DNT = T->getAs<DependentNameType>()) {
-    T = resolveDeclsToType(resolveDependentNameType(DNT), Ctx)
-            .getTypePtrOrNull();
-    if (!T)
+  // Resolve a dependent name to the type it names. This is done before
+  // canonicalizing below, which would discard the sugar of the template
+  // arguments written in its qualifier, such as the declarations of template
+  // parameters (whose default arguments may be needed).
+  if (const auto *DNT = QT->getAs<DependentNameType>()) {
+    QT = resolveDeclsToType(resolveDependentNameType(DNT));
+    if (QT.isNull())
       return nullptr;
-    T = T->getCanonicalTypeInternal().getTypePtr();
   }
+  if (Named)
+    *Named = QT;
+
+  // Unwrap type sugar such as type aliases.
+  const Type *T = QT->getCanonicalTypeInternal().getTypePtr();
 
   if (auto *TD = T->getAsTagDecl()) {
     // Template might not be instantiated yet, fall back to primary template
@@ -196,6 +301,131 @@ TagDecl *HeuristicResolverImpl::resolveTypeToTagDecl(QualType QT) {
     return nullptr;
 
   return TD->getTemplatedDecl();
+}
+
+// `T` is a type named in the declaration of a member of a class template's
+// primary template, which was found by name lookup in `Owner`, a
+// specialization of that template. Using Sema, substitute the template
+// arguments of `Owner` into `T`, giving the type that `T` would have in
+// `Owner`.
+// Returns `T` itself if there is nothing to substitute, and a null type if
+// substitution is not possible, e.g. because there is no Sema, `Owner` is
+// unknown, or substitution would be unsafe.
+QualType HeuristicResolverImpl::substituteOwnerArguments(QualType T,
+                                                         QualType Owner) {
+  if (!S || T.isNull() || Owner.isNull())
+    return QualType();
+  if (!T->isInstantiationDependentType())
+    return T;
+
+  ClassTemplateDecl *CTD = nullptr;
+  const TemplateSpecializationType *TST =
+      Owner->getAsNonAliasTemplateSpecializationType();
+  const auto *CTSD = dyn_cast_if_present<ClassTemplateSpecializationDecl>(
+      Owner->getAsCXXRecordDecl());
+  if (TST) {
+    CTD = dyn_cast_if_present<ClassTemplateDecl>(
+        TST->getTemplateName().getAsTemplateDecl());
+  } else if (CTSD) {
+    // An instantiated specialization is looked into directly, so its members
+    // have no template parameters of its template to substitute.
+    if (CTSD->getTemplateSpecializationKind() != TSK_Undeclared)
+      return T;
+    CTD = CTSD->getSpecializedTemplate();
+  } else {
+    // `Owner` does not name a specialization (e.g. it is a class template's
+    // injected-class-name, used within the template), so its template
+    // parameters stand for themselves.
+    return T;
+  }
+  if (!CTD || CTD->isInvalidDecl())
+    return QualType();
+  // FIXME: For a class template nested in another template, the template
+  // arguments of the enclosing template are needed as well.
+  if (CTD->getTemplateParameters()->getDepth() != 0)
+    return QualType();
+
+  SourceLocation Loc = CTD->getLocation();
+  Sema::SFINAETrap Trap(*S);
+  Sema::InstantiatingTemplate Inst(*S, Loc, CTD->getTemplatedDecl());
+  if (Inst.isInvalid())
+    return QualType();
+
+  // Get the arguments for all of the template's parameters, including defaults
+  // for those that `Owner` does not specify.
+  SmallVector<TemplateArgument, 4> Args;
+  if (TST) {
+    TemplateArgumentListInfo ArgInfo(Loc, Loc);
+    for (const TemplateArgument &Arg : TST->template_arguments())
+      ArgInfo.addArgument(
+          S->getTrivialTemplateArgumentLoc(Arg, QualType(), Loc));
+    Sema::CheckTemplateArgumentInfo CTAI;
+    if (S->CheckTemplateArgumentList(CTD, Loc, ArgInfo, /*DefaultArgs=*/{},
+                                     /*PartialTemplateArgs=*/false, CTAI,
+                                     /*UpdateArgsWithConversions=*/false) ||
+        Trap.hasErrorOccurred())
+      return QualType();
+    Args = std::move(CTAI.SugaredConverted);
+  } else {
+    llvm::append_range(Args, CTSD->getTemplateArgs().asArray());
+  }
+
+  // Substitute into the canonical type: sugar such as a member typedef of the
+  // template would otherwise be kept as is, along with the unsubstituted type
+  // it stands for.
+  QualType Canonical = T.getCanonicalType();
+  SubstitutionSafetyChecker Checker(Args);
+  Checker.TraverseType(Canonical);
+  if (!Checker.Safe)
+    return QualType();
+  MultiLevelTemplateArgumentList MLTAL(CTD, Args, /*Final=*/true);
+  QualType Result = S->SubstType(Canonical, MLTAL, Loc, DeclarationName());
+  if (Result.isNull() || Trap.hasErrorOccurred())
+    return QualType();
+  // Keep the sugar of `T` if substitution did not change anything.
+  return Result == Canonical ? T : Result;
+}
+
+QualType HeuristicResolverImpl::resolveDeclToType(const FoundDecl &FD) {
+  const NamedDecl *D = FD.Decl;
+  if (const auto *TempD = dyn_cast<TemplateDecl>(D)) {
+    D = TempD->getTemplatedDecl();
+  }
+  // Check this before the TypeDecl case below, which a TypedefNameDecl also
+  // satisfies: canonicalizing it would discard the TemplateTypeParmDecl that
+  // the default argument hangs off.
+  if (const auto *TND = dyn_cast<TypedefNameDecl>(D)) {
+    QualType Underlying = TND->getUnderlyingType();
+    if (QualType Substituted = substituteOwnerArguments(Underlying, FD.Owner);
+        !Substituted.isNull())
+      Underlying = Substituted;
+    if (QualType Default = getDefaultTemplateArgument(Underlying);
+        !Default.isNull())
+      return Default;
+    if (Underlying != TND->getUnderlyingType())
+      return Underlying;
+  }
+  if (const auto *TD = dyn_cast<TypeDecl>(D))
+    return Ctx.getCanonicalTypeDeclType(TD);
+  if (const auto *VD = dyn_cast<ValueDecl>(D)) {
+    QualType T = VD->getType();
+    // A function type is left alone: only its return type is of interest
+    // (see resolveTypeOfCallExpr()), and substituting into its parameter
+    // types and exception specification as well is more likely to fail.
+    if (!T->isFunctionType()) {
+      if (QualType Substituted = substituteOwnerArguments(T, FD.Owner);
+          !Substituted.isNull())
+        T = Substituted;
+    }
+    return T;
+  }
+  return QualType();
+}
+
+QualType HeuristicResolverImpl::resolveDeclsToType(const FoundDecls &Found) {
+  if (Found.size() != 1) // Names an overload set -- just bail.
+    return QualType();
+  return resolveDeclToType(Found[0]);
 }
 
 QualType HeuristicResolverImpl::getPointeeType(QualType T) {
@@ -333,7 +563,7 @@ QualType HeuristicResolverImpl::simplifyType(QualType Type, const Expr *E,
   return Current.Type;
 }
 
-std::vector<const NamedDecl *> HeuristicResolverImpl::resolveMemberExpr(
+FoundDecls HeuristicResolverImpl::resolveMemberExpr(
     const CXXDependentScopeMemberExpr *ME) {
   // If the expression has a qualifier, try resolving the member inside the
   // qualifier's type.
@@ -369,7 +599,7 @@ std::vector<const NamedDecl *> HeuristicResolverImpl::resolveMemberExpr(
   return resolveDependentMember(BaseType, ME->getMember(), NoFilter);
 }
 
-std::vector<const NamedDecl *>
+FoundDecls
 HeuristicResolverImpl::resolveDeclRefExpr(const DependentScopeDeclRefExpr *RE) {
   QualType Qualifier = resolveNestedNameSpecifierToType(RE->getQualifier());
   Qualifier = simplifyType(Qualifier, nullptr, /*UnwrapPointer=*/false);
@@ -380,8 +610,8 @@ QualType HeuristicResolverImpl::resolveTypeOfCallExpr(const CallExpr *CE) {
   // resolveExprToType(CE->getCallee()) would bail in the case of multiple
   // overloads, as it can't produce a single type for them. We can be more
   // permissive here, and allow multiple overloads with a common return type.
-  std::vector<const NamedDecl *> CalleeDecls;
-  for (const NamedDecl *D : resolveExprToDecls(CE->getCallee())) {
+  FoundDecls CalleeDecls;
+  for (const FoundDecl &FD : resolveExprToDecls(CE->getCallee())) {
     // The callee may be re-exported from a dependent base class by a using
     // declaration, e.g. libstdc++'s `vector` has `using _Base::get_allocator;`.
     // Such a declaration has no function type of its own, so replace it with
@@ -389,25 +619,34 @@ QualType HeuristicResolverImpl::resolveTypeOfCallExpr(const CallExpr *CE) {
     // within it is handled below just as it is between two distinct callee
     // declarations, so simply flatten it in. Only one level is looked through;
     // a using declaration naming another one is not resolved.
-    if (const auto *UUVD = dyn_cast<UnresolvedUsingValueDecl>(D)) {
-      auto Underlying = resolveUsingValueDecl(UUVD);
+    if (const auto *UUVD = dyn_cast<UnresolvedUsingValueDecl>(FD.Decl)) {
+      auto Underlying = resolveUsingValueDecl(UUVD, FD.Owner);
       CalleeDecls.insert(CalleeDecls.end(), Underlying.begin(),
                          Underlying.end());
       continue;
     }
-    CalleeDecls.push_back(D);
+    CalleeDecls.push_back(FD);
   }
 
   QualType CommonReturnType;
-  for (const NamedDecl *CalleeDecl : CalleeDecls) {
-    QualType CalleeType = resolveDeclToType(CalleeDecl, Ctx);
+  for (const FoundDecl &CalleeDecl : CalleeDecls) {
+    QualType CalleeType = resolveDeclToType(CalleeDecl);
     if (CalleeType.isNull())
       continue;
+    // resolveDeclToType() substitutes template arguments into the type of a
+    // function pointer, but leaves a function type to us.
+    bool IsFunction = CalleeType->isFunctionType();
     if (const auto *FnTypePtr = CalleeType->getAs<PointerType>())
       CalleeType = FnTypePtr->getPointeeType();
     if (const FunctionType *FnType = CalleeType->getAs<FunctionType>()) {
-      QualType ReturnType =
-          simplifyType(FnType->getReturnType(), nullptr, false);
+      QualType ReturnType = FnType->getReturnType();
+      if (IsFunction) {
+        if (QualType Substituted =
+                substituteOwnerArguments(ReturnType, CalleeDecl.Owner);
+            !Substituted.isNull())
+          ReturnType = Substituted;
+      }
+      ReturnType = simplifyType(ReturnType, nullptr, false);
       if (!CommonReturnType.isNull() && CommonReturnType != ReturnType) {
         return {}; // conflicting return types
       }
@@ -417,35 +656,48 @@ QualType HeuristicResolverImpl::resolveTypeOfCallExpr(const CallExpr *CE) {
   return CommonReturnType;
 }
 
-std::vector<const NamedDecl *>
-HeuristicResolverImpl::resolveCalleeOfCallExpr(const CallExpr *CE) {
+FoundDecls HeuristicResolverImpl::resolveCalleeOfCallExpr(const CallExpr *CE) {
   if (const auto *ND = dyn_cast_or_null<NamedDecl>(CE->getCalleeDecl())) {
-    return {ND};
+    return {{ND, QualType()}};
   }
 
   return resolveExprToDecls(CE->getCallee());
 }
 
-std::vector<const NamedDecl *> HeuristicResolverImpl::resolveUsingValueDecl(
-    const UnresolvedUsingValueDecl *UUVD) {
+FoundDecls HeuristicResolverImpl::resolveUsingValueDecl(
+    const UnresolvedUsingValueDecl *UUVD, QualType Owner) {
   NestedNameSpecifier Qualifier = UUVD->getQualifier();
   if (Qualifier.getKind() != NestedNameSpecifier::Kind::Type)
     return {};
-  return resolveDependentMember(QualType(Qualifier.getAsType(), 0),
-                                UUVD->getNameInfo().getName(), ValueFilter);
+  // The qualifier is written in terms of the template parameters of the class
+  // containing the using-declaration.
+  QualType QualifierType(Qualifier.getAsType(), 0);
+  if (QualType Substituted = substituteOwnerArguments(QualifierType, Owner);
+      !Substituted.isNull())
+    QualifierType = Substituted;
+  return resolveDependentMember(QualifierType, UUVD->getNameInfo().getName(),
+                                ValueFilter);
 }
 
-std::vector<const NamedDecl *>
+FoundDecls
 HeuristicResolverImpl::resolveDependentNameType(const DependentNameType *DNT) {
-  if (auto [_, inserted] = SeenDependentNameTypes.insert(DNT); !inserted)
+  // Use the canonical type, so that differently sugared spellings of the same
+  // dependent name are recognized as such.
+  const auto *CanonicalDNT =
+      cast<DependentNameType>(DNT->getCanonicalTypeInternal().getTypePtr());
+  if (auto [_, inserted] = SeenDependentNameTypes.insert(CanonicalDNT);
+      !inserted)
     return {};
+  if (DependentNameTypeDepth >= 16)
+    return {};
+  llvm::SaveAndRestore Depth(DependentNameTypeDepth,
+                             DependentNameTypeDepth + 1);
   return resolveDependentMember(
       resolveNestedNameSpecifierToType(DNT->getQualifier()),
       DNT->getIdentifier(), TypeFilter);
 }
 
-std::vector<const NamedDecl *>
-HeuristicResolverImpl::resolveTemplateSpecializationType(
+FoundDecls HeuristicResolverImpl::resolveTemplateSpecializationType(
     const TemplateSpecializationType *TST) {
   if (TST->getTemplateName().getKind() == TemplateName::DependentTemplate) {
     const DependentTemplateStorage &DTN =
@@ -457,8 +709,7 @@ HeuristicResolverImpl::resolveTemplateSpecializationType(
   return {};
 }
 
-std::vector<const NamedDecl *>
-HeuristicResolverImpl::resolveExprToDecls(const Expr *E) {
+FoundDecls HeuristicResolverImpl::resolveExprToDecls(const Expr *E) {
   if (const auto *ME = dyn_cast<CXXDependentScopeMemberExpr>(E)) {
     return resolveMemberExpr(ME);
   }
@@ -466,19 +717,22 @@ HeuristicResolverImpl::resolveExprToDecls(const Expr *E) {
     return resolveDeclRefExpr(RE);
   }
   if (const auto *OE = dyn_cast<OverloadExpr>(E)) {
-    return {OE->decls_begin(), OE->decls_end()};
+    FoundDecls Result;
+    for (const NamedDecl *D : OE->decls())
+      Result.push_back({D, QualType()});
+    return Result;
   }
   if (const auto *CE = dyn_cast<CallExpr>(E)) {
     QualType T = resolveTypeOfCallExpr(CE);
     if (const auto *D = resolveTypeToTagDecl(T)) {
-      return {D};
+      return {{D, QualType()}};
     }
     return {};
   }
   if (const auto *ME = dyn_cast<MemberExpr>(E))
-    return {ME->getMemberDecl()};
+    return {{ME->getMemberDecl(), QualType()}};
   if (const auto *DRE = dyn_cast<DeclRefExpr>(E))
-    return {DRE->getDecl()};
+    return {{DRE->getDecl(), QualType()}};
 
   return {};
 }
@@ -509,9 +763,9 @@ QualType HeuristicResolverImpl::resolveExprToType(const Expr *E) {
     }
   }
 
-  std::vector<const NamedDecl *> Decls = resolveExprToDecls(E);
+  FoundDecls Decls = resolveExprToDecls(E);
   if (!Decls.empty())
-    return resolveDeclsToType(Decls, Ctx);
+    return resolveDeclsToType(Decls);
 
   return E->getType();
 }
@@ -528,11 +782,9 @@ QualType HeuristicResolverImpl::resolveNestedNameSpecifierToType(
     // FIXME: Should this handle the DependentTemplateSpecializationType as
     // well?
     if (const auto *DTN = dyn_cast<DependentNameType>(T))
-      return resolveDeclsToType(
-          resolveDependentMember(
-              resolveNestedNameSpecifierToType(DTN->getQualifier()),
-              DTN->getIdentifier(), TypeFilter),
-          Ctx);
+      return resolveDeclsToType(resolveDependentMember(
+          resolveNestedNameSpecifierToType(DTN->getQualifier()),
+          DTN->getIdentifier(), TypeFilter));
     return QualType(T, 0);
   }
   default:
@@ -546,30 +798,57 @@ bool isOrdinaryMember(const NamedDecl *ND) {
                                      Decl::IDNS_Member);
 }
 
-bool findOrdinaryMember(const CXXRecordDecl *RD, CXXBasePath &Path,
-                        DeclarationName Name) {
-  Path.Decls = RD->lookup(Name).begin();
-  for (DeclContext::lookup_iterator I = Path.Decls, E = I.end(); I != E; ++I)
-    if (isOrdinaryMember(*I))
+// Look `Name` up in the base classes of `RD`, which is named by `Owner`,
+// depth-first. Add the declarations found in the first base class that has any
+// ordinary members of that name to `Results`, and return whether there was one.
+// This is similar to CXXRecordDecl::lookupInBases(), except that the template
+// arguments of each class are substituted into the base-specifiers written in
+// it, so that the template arguments of each base class are known as well.
+// `Visiting` holds the classes on the path from the class lookup started in to
+// `RD`, to guard against cycles.
+bool HeuristicResolverImpl::lookupInDependentBases(
+    const CXXRecordDecl *RD, QualType Owner, DeclarationName Name,
+    llvm::function_ref<bool(const NamedDecl *ND)> Filter, FoundDecls &Results,
+    llvm::SmallPtrSetImpl<const CXXRecordDecl *> &Visiting) {
+  for (const CXXBaseSpecifier &Base : RD->bases()) {
+    QualType BaseType = Base.getType();
+    // If substitution is not possible, the base class can still be looked into,
+    // but its template arguments are unknown.
+    QualType Substituted = substituteOwnerArguments(BaseType, Owner);
+    if (!Substituted.isNull())
+      BaseType = Substituted;
+    QualType BaseNamed;
+    auto *BaseRD = dyn_cast_if_present<CXXRecordDecl>(
+        resolveTypeToTagDecl(BaseType, &BaseNamed));
+    if (!BaseRD || !BaseRD->hasDefinition())
+      continue;
+    BaseRD = BaseRD->getDefinition();
+    if (!Visiting.insert(BaseRD).second)
+      continue;
+    QualType BaseOwner = Substituted.isNull() ? QualType() : BaseNamed;
+
+    bool Found = false;
+    for (const NamedDecl *ND : BaseRD->lookup(Name)) {
+      if (!isOrdinaryMember(ND))
+        continue;
+      Found = true;
+      if (Filter(ND))
+        Results.push_back({ND, BaseOwner});
+    }
+    if (!Found)
+      Found = lookupInDependentBases(BaseRD, BaseOwner, Name, Filter, Results,
+                                     Visiting);
+    Visiting.erase(BaseRD);
+    if (Found)
       return true;
-
-  return false;
-}
-
-bool HeuristicResolverImpl::findOrdinaryMemberInDependentClasses(
-    const CXXBaseSpecifier *Specifier, CXXBasePath &Path,
-    DeclarationName Name) {
-  TagDecl *TD = resolveTypeToTagDecl(Specifier->getType());
-  if (const auto *RD = dyn_cast_if_present<CXXRecordDecl>(TD)) {
-    return findOrdinaryMember(RD, Path, Name);
   }
   return false;
 }
 
-std::vector<const NamedDecl *> HeuristicResolverImpl::lookupDependentName(
-    CXXRecordDecl *RD, DeclarationName Name,
+FoundDecls HeuristicResolverImpl::lookupDependentName(
+    CXXRecordDecl *RD, QualType Owner, DeclarationName Name,
     llvm::function_ref<bool(const NamedDecl *ND)> Filter) {
-  std::vector<const NamedDecl *> Results;
+  FoundDecls Results;
 
   // Lookup in the class.
   bool AnyOrdinaryMembers = false;
@@ -577,43 +856,36 @@ std::vector<const NamedDecl *> HeuristicResolverImpl::lookupDependentName(
     if (isOrdinaryMember(ND))
       AnyOrdinaryMembers = true;
     if (Filter(ND))
-      Results.push_back(ND);
+      Results.push_back({ND, Owner});
   }
   if (AnyOrdinaryMembers)
     return Results;
 
   // Perform lookup into our base classes.
-  CXXBasePaths Paths;
-  Paths.setOrigin(RD);
-  if (!RD->lookupInBases(
-          [&](const CXXBaseSpecifier *Specifier, CXXBasePath &Path) {
-            return findOrdinaryMemberInDependentClasses(Specifier, Path, Name);
-          },
-          Paths, /*LookupInDependent=*/true))
-    return Results;
-  for (DeclContext::lookup_iterator I = Paths.front().Decls, E = I.end();
-       I != E; ++I) {
-    if (isOrdinaryMember(*I) && Filter(*I))
-      Results.push_back(*I);
-  }
+  llvm::SmallPtrSet<const CXXRecordDecl *, 4> Visiting;
+  Visiting.insert(RD);
+  lookupInDependentBases(RD, Owner, Name, Filter, Results, Visiting);
   return Results;
 }
 
-std::vector<const NamedDecl *> HeuristicResolverImpl::resolveDependentMember(
+FoundDecls HeuristicResolverImpl::resolveDependentMember(
     QualType QT, DeclarationName Name,
     llvm::function_ref<bool(const NamedDecl *ND)> Filter) {
-  TagDecl *TD = resolveTypeToTagDecl(QT);
+  QualType Owner;
+  TagDecl *TD = resolveTypeToTagDecl(QT, &Owner);
   if (!TD)
     return {};
   if (auto *ED = dyn_cast<EnumDecl>(TD)) {
-    auto Result = ED->lookup(Name);
-    return {Result.begin(), Result.end()};
+    FoundDecls Result;
+    for (const NamedDecl *D : ED->lookup(Name))
+      Result.push_back({D, QualType()});
+    return Result;
   }
   if (auto *RD = dyn_cast<CXXRecordDecl>(TD)) {
     if (!RD->hasDefinition())
       return {};
     RD = RD->getDefinition();
-    return lookupDependentName(RD, Name, [&](const NamedDecl *ND) {
+    return lookupDependentName(RD, Owner, Name, [&](const NamedDecl *ND) {
       if (!Filter(ND))
         return false;
       if (const auto *MD = dyn_cast<CXXMethodDecl>(ND)) {
@@ -680,54 +952,57 @@ HeuristicResolverImpl::getFunctionProtoTypeLoc(const Expr *Fn) {
 
 std::vector<const NamedDecl *> HeuristicResolver::resolveMemberExpr(
     const CXXDependentScopeMemberExpr *ME) const {
-  return HeuristicResolverImpl(Ctx).resolveMemberExpr(ME);
+  return stripOwners(HeuristicResolverImpl(Ctx, S).resolveMemberExpr(ME));
 }
 std::vector<const NamedDecl *> HeuristicResolver::resolveDeclRefExpr(
     const DependentScopeDeclRefExpr *RE) const {
-  return HeuristicResolverImpl(Ctx).resolveDeclRefExpr(RE);
+  return stripOwners(HeuristicResolverImpl(Ctx, S).resolveDeclRefExpr(RE));
 }
 std::vector<const NamedDecl *>
 HeuristicResolver::resolveCalleeOfCallExpr(const CallExpr *CE) const {
-  return HeuristicResolverImpl(Ctx).resolveCalleeOfCallExpr(CE);
+  return stripOwners(HeuristicResolverImpl(Ctx, S).resolveCalleeOfCallExpr(CE));
 }
 std::vector<const NamedDecl *> HeuristicResolver::resolveUsingValueDecl(
     const UnresolvedUsingValueDecl *UUVD) const {
-  return HeuristicResolverImpl(Ctx).resolveUsingValueDecl(UUVD);
+  return stripOwners(HeuristicResolverImpl(Ctx, S).resolveUsingValueDecl(UUVD));
 }
 std::vector<const NamedDecl *> HeuristicResolver::resolveDependentNameType(
     const DependentNameType *DNT) const {
-  return HeuristicResolverImpl(Ctx).resolveDependentNameType(DNT);
+  return stripOwners(
+      HeuristicResolverImpl(Ctx, S).resolveDependentNameType(DNT));
 }
 std::vector<const NamedDecl *>
 HeuristicResolver::resolveTemplateSpecializationType(
     const TemplateSpecializationType *TST) const {
-  return HeuristicResolverImpl(Ctx).resolveTemplateSpecializationType(TST);
+  return stripOwners(
+      HeuristicResolverImpl(Ctx, S).resolveTemplateSpecializationType(TST));
 }
 QualType HeuristicResolver::resolveNestedNameSpecifierToType(
     NestedNameSpecifier NNS) const {
-  return HeuristicResolverImpl(Ctx).resolveNestedNameSpecifierToType(NNS);
+  return HeuristicResolverImpl(Ctx, S).resolveNestedNameSpecifierToType(NNS);
 }
 std::vector<const NamedDecl *> HeuristicResolver::lookupDependentName(
     CXXRecordDecl *RD, DeclarationName Name,
     llvm::function_ref<bool(const NamedDecl *ND)> Filter) {
-  return HeuristicResolverImpl(Ctx).lookupDependentName(RD, Name, Filter);
+  return stripOwners(HeuristicResolverImpl(Ctx, S).lookupDependentName(
+      RD, QualType(), Name, Filter));
 }
 const QualType HeuristicResolver::getPointeeType(QualType T) const {
-  return HeuristicResolverImpl(Ctx).getPointeeType(T);
+  return HeuristicResolverImpl(Ctx, S).getPointeeType(T);
 }
 TagDecl *HeuristicResolver::resolveTypeToTagDecl(QualType T) const {
-  return HeuristicResolverImpl(Ctx).resolveTypeToTagDecl(T);
+  return HeuristicResolverImpl(Ctx, S).resolveTypeToTagDecl(T);
 }
 QualType HeuristicResolver::simplifyType(QualType Type, const Expr *E,
                                          bool UnwrapPointer) {
-  return HeuristicResolverImpl(Ctx).simplifyType(Type, E, UnwrapPointer);
+  return HeuristicResolverImpl(Ctx, S).simplifyType(Type, E, UnwrapPointer);
 }
 QualType HeuristicResolver::resolveExprToType(const Expr *E) const {
-  return HeuristicResolverImpl(Ctx).resolveExprToType(E);
+  return HeuristicResolverImpl(Ctx, S).resolveExprToType(E);
 }
 FunctionProtoTypeLoc
 HeuristicResolver::getFunctionProtoTypeLoc(const Expr *Fn) const {
-  return HeuristicResolverImpl(Ctx).getFunctionProtoTypeLoc(Fn);
+  return HeuristicResolverImpl(Ctx, S).getFunctionProtoTypeLoc(Fn);
 }
 
 } // namespace clang

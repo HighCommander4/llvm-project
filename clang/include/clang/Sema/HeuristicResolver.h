@@ -107,9 +107,10 @@ public:
 
 private:
   ASTContext &Ctx;
-  // Not used yet; will be used by heuristics that need to perform template
-  // argument substitution.
-  [[maybe_unused]] Sema *S;
+  // Used to substitute the template arguments of a class template
+  // specialization into the types of the members found in its primary
+  // template, if not null.
+  Sema *S;
 };
 
 } // namespace clang
